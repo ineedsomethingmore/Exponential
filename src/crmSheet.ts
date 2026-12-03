@@ -41,14 +41,21 @@ async function allPeople(teamId: string): Promise<SheetPerson[]> {
   }
 }
 
+/** An email the team sent is filed as a submission too (the mailbox sync marks it processing.direction 'outbound', so
+ *  the inbound agent can update the person from it), but it is OUR words, never what the person wrote. */
+const SAID_COLS = 'id, person_id, received_at, text_body, channel, direction:processing->>direction';
+const ours = (s: { direction?: string | null; processing?: { direction?: string } | null }) =>
+  s.direction === 'outbound' || s.processing?.direction === 'outbound';
+
 /** The latest thing each person wrote to us (form note, message, reply), for the overview and the "Wrote" column. */
 async function lastWords(teamId: string): Promise<Record<string, LastWords>> {
   const out: Record<string, LastWords> = {};
   for (let from = 0; ; from += PAGE) {
-    const { data, error } = await supabase.from('crm_submissions').select('id, person_id, received_at, text_body, channel').eq('team_id', teamId)
+    const { data, error } = await supabase.from('crm_submissions').select(SAID_COLS).eq('team_id', teamId)
       .not('person_id', 'is', null).order('received_at', { ascending: false }).range(from, from + PAGE - 1);
     if (error) throw error;
-    for (const s of (data ?? []) as { id: string; person_id: string; received_at: string; text_body: string | null; channel: string }[]) {
+    for (const s of (data ?? []) as { id: string; person_id: string; received_at: string; text_body: string | null; channel: string; direction: string | null }[]) {
+      if (ours(s)) continue;
       const text = (s.text_body ?? '').trim();
       if (text && !out[s.person_id]) out[s.person_id] = { at: s.received_at, text, channel: s.channel, id: s.id };
     }
@@ -90,8 +97,8 @@ export function subscribeSheet(teamId: string, cloud: boolean, h: {
     else h.person(p.new as SheetPerson);
   });
   ch.on('postgres_changes', { event: '*', schema: 'public', table: 'crm_submissions', filter }, (p) => {
-    const r = p.new as { id?: string; person_id?: string | null; received_at?: string; text_body?: string | null; channel?: string } | null;
-    if (r?.person_id && r.received_at) h.words(r.person_id, { at: r.received_at, text: (r.text_body ?? '').trim(), channel: r.channel ?? '', id: r.id });
+    const r = p.new as { id?: string; person_id?: string | null; received_at?: string; text_body?: string | null; channel?: string; processing?: { direction?: string } | null } | null;
+    if (r?.person_id && r.received_at && !ours(r)) h.words(r.person_id, { at: r.received_at, text: (r.text_body ?? '').trim(), channel: r.channel ?? '', id: r.id });
   });
   ch.subscribe();
   return () => { supabase.removeChannel(ch); };
@@ -118,8 +125,8 @@ export const writeCell = (teamId: string, me: string, person: SheetPerson, col: 
 export async function writeSaid(teamId: string, me: string, personId: string, subId: string | null, before: string | null, text: string | null): Promise<LastWords> {
   let id = subId;
   if (!id) {
-    const { data } = await supabase.from('crm_submissions').select('id, received_at').eq('person_id', personId).order('received_at', { ascending: false }).limit(1);
-    id = (data as { id: string }[] | null)?.[0]?.id ?? null;
+    const { data } = await supabase.from('crm_submissions').select('id, received_at, direction:processing->>direction').eq('person_id', personId).order('received_at', { ascending: false }).limit(20);
+    id = ((data ?? []) as { id: string; direction: string | null }[]).find((s) => !ours(s))?.id ?? null;
   }
   let row: { id: string; received_at: string; channel: string; text_body: string | null };
   if (id) {
